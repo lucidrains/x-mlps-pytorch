@@ -170,3 +170,41 @@ values = critic(state) # (1,)
     url       = {https://openreview.net/forum?id=cGDAkQo1C0p}
 }
 ```
+
+```bibtex
+@inproceedings{kim2026vsimba,
+    title     = {V-Simba: Unleashing the Architectural Potential of RL in Visual Continuous Control},
+    author    = {Donghu Kim and Youngdo Lee and Hojoon Lee and Johan Obando-Ceron and Byungkun Lee and Aaron Courville and Pablo Samuel Castro and Jaegul Choo and Clare Lyle},
+    booktitle = {Reinforcement Learning Conference (RLC)},
+    year      = {2026},
+    eprint    = {2608.07870},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url       = {https://arxiv.org/abs/2608.07870}
+}
+```
+
+```bibtex
+@misc{trumpp2025impoola,
+    title     = {Impoola: The Power of Average Pooling for Image-Based Deep Reinforcement Learning},
+    author    = {Raphael Trumpp and Ansgar Sch{\"a}fftlein and Mirco Theile and Marco Caccamo},
+    year      = {2025},
+    eprint    = {2503.05546},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url       = {https://arxiv.org/abs/2503.05546}
+}
+```
+
+```bibtex
+@inproceedings{liu2018coordconv,
+    title     = {An Intriguing Failing of Convolutional Neural Networks and the CoordConv Solution},
+    author    = {Rosanne Liu and Joel Lehman and Piero Molino and Felipe Petroski Such and Eric Frank and Alex Sergeev and Jason Yosinski},
+    booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+    year      = {2018},
+    eprint    = {1807.03247},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CV},
+    url       = {https://arxiv.org/abs/1807.03247}
+}
+```

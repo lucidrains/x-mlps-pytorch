@@ -82,3 +82,8 @@ from x_mlps_pytorch.past_action_encoder import (
     ContinuousPastActions,
     DiscretePastActions
 )
+
+from x_mlps_pytorch.vision_simba import (
+    VisionSimba,
+    InterpolatedSpatialPool
+)
