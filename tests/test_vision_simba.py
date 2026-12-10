@@ -201,7 +201,7 @@ def test_vision_simba_multiview_e2e(share_params, view_embed_mode, combine_views
 
     assert out.shape == expected_shape
     assert gate.shape == (4, num_views, dim_out)
-    assert (gate >= 0.).all() and (gate <= 1.).all()
+    assert torch.allclose(gate, torch.zeros_like(gate))
 
     # list/tuple input matches stacked tensor
     assert torch.allclose(out, enc(list(imgs.unbind(dim = 1))), atol = 1e-5)
@@ -220,13 +220,15 @@ def test_vision_simba_multiview_param_sharing_and_heterogeneous_e2e():
     torch.manual_seed(0)
     kw = dict(dim = 32, channels = 3, dim_out = 64, image_size = 16)
 
-    single = VisionSimba(**kw)
+    single = VisionSimba(**kw, pool_weight = 0.)
     separate = VisionSimba(**kw, num_views = 3, share_params = False, combine_views = 'stack')
     shared_add = VisionSimba(**kw, num_views = 3, share_params = True, view_embed_mode = 'add', combine_views = 'stack')
     shared_film = VisionSimba(**kw, num_views = 3, share_params = True, view_embed_mode = 'film', combine_views = 'stack')
     shared_none = VisionSimba(**kw, num_views = 3, share_params = True, view_embed_mode = 'none', combine_views = 'stack')
 
     n_single = sum(p.numel() for p in single.parameters())
+    assert separate.pool_weight == 0. and shared_add.pool_weight == 0.
+    assert VisionSimba(**kw, num_views = 2, pool_weight = 'learned').pool_weight is None
     assert sum(p.numel() for p in separate.parameters()) == 3 * n_single
     assert sum(p.numel() for p in shared_none.parameters()) == n_single
     assert sum(p.numel() for p in shared_add.parameters()) == n_single + 3 * 32

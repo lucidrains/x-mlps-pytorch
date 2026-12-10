@@ -77,6 +77,18 @@ def cast_view_sizes(size, num_views):
     assert len(size) == num_views, f'expected {num_views} sizes, got {len(size)}'
     return tuple(maybe(pair)(s) for s in size)
 
+def resolve_pool_weight(pool_weight, is_multiview):
+    if not exists(pool_weight):
+        return 0. if is_multiview else None
+
+    if pool_weight == 'learned':
+        return None
+
+    assert isinstance(pool_weight, (int, float)) and not isinstance(pool_weight, bool) and 0. <= pool_weight <= 1., \
+        f"pool_weight must be None, 'learned', or a float in [0, 1], got {pool_weight!r}"
+
+    return float(pool_weight)
+
 def resolve_spatial_shape(image_sizes, grid_sizes, stem, pool_weight):
     if pool_weight == 1.:
         return None
@@ -324,7 +336,7 @@ class VisionSimba(Module):
         downsample_factor = 4,
         stem_kernel_size = 3,
         coord_conv = False,
-        pool_weight: float | None = None,
+        pool_weight: float | Literal['learned'] | None = None,
         pool_kwargs: dict = dict(),
         activation = nn.SiLU(),
         use_rmsnorm = False,
@@ -350,12 +362,15 @@ class VisionSimba(Module):
         assert not (combine_views == 'attn' and not exists(dim_out)), "combine_views = 'attn' requires dim_out"
 
         is_multiview = num_views > 1
+        pool_weight = resolve_pool_weight(pool_weight, is_multiview)
+
         self.num_views = num_views
         self.view_channels = view_channels
         self.channels = view_channels[0] if all_equal(view_channels) else view_channels
         self.share_params = share_params if is_multiview else False
         self.combine_views = combine_views
         self.has_pool = exists(dim_out)
+        self.pool_weight = pool_weight if self.has_pool else None
         self.dim_out = dim_out
         if is_multiview and combine_views == 'concat' and exists(dim_out):
             self.dim_out = dim_out * num_views
