@@ -162,3 +162,179 @@ def test_interpolated_spatial_pool_learns_to_specialize():
     gates = pool_mix.pool_gate.sigmoid()
     assert gates[:2].mean().item() > 0.85
     assert gates[2:].mean().item() < 0.15
+
+
+@pytest.mark.parametrize('share_params,view_embed_mode', (
+    (False, 'add'),
+    (True, 'add'),
+    (True, 'film'),
+    (True, 'none'),
+))
+@pytest.mark.parametrize('combine_views', ('mean', 'sum', 'concat', 'attn', 'stack'))
+def test_vision_simba_multiview_e2e(share_params, view_embed_mode, combine_views):
+    torch.manual_seed(0)
+    num_views = 2
+    dim_out = 32
+
+    enc = VisionSimba(
+        dim = 16,
+        channels = 3,
+        dim_out = dim_out,
+        image_size = 16,
+        num_views = num_views,
+        share_params = share_params,
+        view_embed_mode = view_embed_mode,
+        combine_views = combine_views,
+        coord_conv = True,
+    )
+
+    imgs = torch.randn(4, num_views, 3, 16, 16)
+    out, gate = enc(imgs, return_gate = True)
+
+    expected_shape = {
+        'mean': (4, dim_out),
+        'sum': (4, dim_out),
+        'attn': (4, dim_out),
+        'concat': (4, num_views * dim_out),
+        'stack': (4, num_views, dim_out),
+    }[combine_views]
+
+    assert out.shape == expected_shape
+    assert gate.shape == (4, num_views, dim_out)
+    assert (gate >= 0.).all() and (gate <= 1.).all()
+
+    # list/tuple input matches stacked tensor
+    assert torch.allclose(out, enc(list(imgs.unbind(dim = 1))), atol = 1e-5)
+
+    # unbatched (v c h w) and video (b t v c h w)
+    assert enc(torch.randn(num_views, 3, 16, 16)).shape == expected_shape[1:]
+    assert enc(torch.randn(2, 3, num_views, 3, 16, 16)).shape == (2, 3, *expected_shape[1:])
+
+    # backward reaches every parameter
+    out.pow(2).sum().backward()
+    for name, p in enc.named_parameters():
+        assert p.grad is not None and p.grad.abs().sum().item() > 0., f'missing/zero grad for {name}'
+
+
+def test_vision_simba_multiview_param_sharing_and_heterogeneous_e2e():
+    torch.manual_seed(0)
+    kw = dict(dim = 32, channels = 3, dim_out = 64, image_size = 16)
+
+    single = VisionSimba(**kw)
+    separate = VisionSimba(**kw, num_views = 3, share_params = False, combine_views = 'stack')
+    shared_add = VisionSimba(**kw, num_views = 3, share_params = True, view_embed_mode = 'add', combine_views = 'stack')
+    shared_film = VisionSimba(**kw, num_views = 3, share_params = True, view_embed_mode = 'film', combine_views = 'stack')
+    shared_none = VisionSimba(**kw, num_views = 3, share_params = True, view_embed_mode = 'none', combine_views = 'stack')
+
+    n_single = sum(p.numel() for p in single.parameters())
+    assert sum(p.numel() for p in separate.parameters()) == 3 * n_single
+    assert sum(p.numel() for p in shared_none.parameters()) == n_single
+    assert sum(p.numel() for p in shared_add.parameters()) == n_single + 3 * 32
+    assert sum(p.numel() for p in shared_film.parameters()) == n_single + 2 * (2 + 2) * 3 * 32
+
+    # identical image across views: view embeddings break symmetry, pure sharing preserves it
+    img = torch.randn(2, 3, 16, 16)
+    same_views = torch.stack((img, img, img), dim = 1)
+
+    assert not torch.allclose(separate(same_views)[:, 0], separate(same_views)[:, 1], atol = 1e-4)
+    assert not torch.allclose(shared_add(same_views)[:, 0], shared_add(same_views)[:, 1], atol = 1e-5)
+    assert not torch.allclose(shared_film(same_views)[:, 0], shared_film(same_views)[:, 1], atol = 1e-5)
+    assert torch.allclose(shared_none(same_views)[:, 0], shared_none(same_views)[:, 1], atol = 1e-6)
+
+    # heterogeneous RGB (3ch, 64x64) + depth (1ch, 32x32)
+    enc_rgbd = VisionSimba(
+        dim = 16,
+        channels = (3, 1),
+        dim_out = 32,
+        image_size = [(64, 64), (32, 32)],
+        combine_views = 'concat',
+    )
+    out = enc_rgbd((torch.randn(3, 3, 64, 64), torch.randn(3, 1, 32, 32)))
+    assert out.shape == (3, 64)
+    out.sum().backward()
+
+    # shared encoder with different spatial resolutions via grid_size + feature map mode
+    enc_grid = VisionSimba(dim = 16, channels = 3, dim_out = 32, grid_size = 4, num_views = 2, share_params = True, view_embed_mode = 'film')
+    out_grid = enc_grid((torch.randn(3, 3, 32, 32), torch.randn(3, 3, 16, 24)))
+    assert out_grid.shape == (3, 32)
+    out_grid.sum().backward()
+
+    enc_fmap = VisionSimba(dim = 16, channels = 3, dim_proj = 8, num_views = 2, share_params = True)
+    assert enc_fmap(torch.randn(2, 2, 3, 16, 16)).shape == (2, 2, 8, 4, 4)
+
+    feats = enc_fmap((torch.randn(2, 3, 16, 16), torch.randn(2, 3, 32, 24)))
+    assert isinstance(feats, tuple) and feats[0].shape == (2, 8, 4, 4) and feats[1].shape == (2, 8, 8, 6)
+
+
+@pytest.mark.parametrize('view_embed_mode', ('add', 'film'))
+def test_vision_simba_shared_view_embedding_learns_asymmetric_task(view_embed_mode):
+    # target = mean(view_0) - mean(view_1): anti-symmetric across views,
+    # impossible under share_params=True + combine_views='mean' without injected view embeddings
+    torch.manual_seed(7)
+
+    enc = VisionSimba(
+        dim = 24,
+        channels = 3,
+        dim_out = 3,
+        depth = 2,
+        image_size = 8,
+        downsample_factor = 4,
+        pool_weight = 1.,
+        num_views = 2,
+        share_params = True,
+        view_embed_mode = view_embed_mode,
+        combine_views = 'mean',
+    )
+    opt = torch.optim.AdamW(enc.parameters(), lr = 1e-2)
+
+    for _ in range(250):
+        v0 = torch.randn(32, 3, 1, 1).expand(32, 3, 8, 8)
+        v1 = torch.randn(32, 3, 1, 1).expand(32, 3, 8, 8)
+        target = v0[:, :, 0, 0] - v1[:, :, 0, 0]
+        loss = (enc((v0, v1)) - target).pow(2).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    with torch.no_grad():
+        v0 = torch.randn(64, 3, 1, 1).expand(64, 3, 8, 8)
+        v1 = torch.randn(64, 3, 1, 1).expand(64, 3, 8, 8)
+        eval_loss = (enc((v0, v1)) - (v0[:, :, 0, 0] - v1[:, :, 0, 0])).pow(2).mean().item()
+
+    assert eval_loss < 0.08
+
+
+def test_vision_simba_view_attention_learns_informative_view():
+    # view 0 is pure noise, view 1 carries the signal -> view_attn focuses on view 1
+    torch.manual_seed(11)
+
+    enc = VisionSimba(
+        dim = 16,
+        channels = 3,
+        dim_out = 3,
+        depth = 1,
+        image_size = 8,
+        downsample_factor = 4,
+        pool_weight = 1.,
+        num_views = 2,
+        share_params = True,
+        view_embed_mode = 'none',
+        combine_views = 'attn',
+    )
+    opt = torch.optim.AdamW(enc.parameters(), lr = 3e-2)
+
+    for _ in range(160):
+        noise = torch.randn(32, 3, 8, 8)
+        signal = torch.randn(32, 3, 1, 1).expand(32, 3, 8, 8)
+        loss = (enc((noise, signal)) - signal[:, :, 0, 0]).pow(2).mean()
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    with torch.no_grad():
+        noise = torch.randn(64, 3, 8, 8)
+        signal = torch.randn(64, 3, 1, 1).expand(64, 3, 8, 8)
+        per_view = enc._encode(torch.stack((noise, signal), dim = 1))
+        weights = enc.view_attn.attn_weights(per_view).mean(dim = 0)
+
+    assert weights[1].item() > 0.90
