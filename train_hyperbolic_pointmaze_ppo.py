@@ -95,6 +95,15 @@ def orthogonal_init_mlp(mlp: MLP, hidden_gain: float = math.sqrt(2.), last_gain:
             nn.init.zeros_(linear.bias)
     return mlp
 
+def resolve_device(device: str) -> torch.device:
+    if device == 'auto':
+        if torch.cuda.is_available():
+            return torch.device('cuda')
+        if torch.backends.mps.is_available():
+            return torch.device('mps')
+        return torch.device('cpu')
+    return torch.device(device)
+
 def read_curvature(module: Module) -> float:
     return float(module.curvature.item()) if hasattr(module, 'curvature') else 0.
 
@@ -135,6 +144,8 @@ class RunConfig:
     entropy_coef: float = 0.
     max_grad_norm: float = 0.5
     eval_episodes: int = 16
+    device: str = 'cpu'
+    use_fused_kernel: bool = True
 
 # reward scaling
 
@@ -178,7 +189,8 @@ def build_arm(
     action_dim: int,
     action_bounds: np.ndarray,
     hidden_dim: int = 32,
-    init_curvature: float = 0.25
+    init_curvature: float = 0.25,
+    use_fused_kernel: bool = True
 ) -> tuple[Actor, Module]:
     if arm == 'mlp':
         actor_net = orthogonal_init_mlp(MLP(obs_dim, hidden_dim, hidden_dim, action_dim, activation = nn.SiLU()), last_gain = 0.01)
@@ -190,7 +202,8 @@ def build_arm(
             activation = nn.SiLU() if is_hyperplane else nn.Tanh(),
             curvature = init_curvature,
             learnable_curvature = True,
-            feature_scaling = is_hyperplane
+            feature_scaling = is_hyperplane,
+            use_fused_kernel = use_fused_kernel
         )
         actor_net = HyperbolicMLP(obs_dim, hidden_dim, hidden_dim, action_dim, output_init_scale = 0.01, **kwargs)
         critic_net = HyperbolicMLP(obs_dim, hidden_dim, hidden_dim, 1, output_init_scale = 1., squeeze_out = True, **kwargs)
@@ -244,10 +257,15 @@ class PPOAgent:
         self.action_dim = action_dim
         self.action_bounds = action_bounds
 
-        self.actor, self.critic = build_arm(
+        self.device = resolve_device(cfg.device)
+        actor, critic = build_arm(
             cfg.arm, obs_dim, action_dim, action_bounds,
-            hidden_dim = cfg.hidden_dim, init_curvature = cfg.init_curvature
+            hidden_dim = cfg.hidden_dim,
+            init_curvature = cfg.init_curvature,
+            use_fused_kernel = cfg.use_fused_kernel
         )
+        self.actor = actor.to(self.device)
+        self.critic = critic.to(self.device)
         self.all_params = list(self.actor.parameters()) + list(self.critic.parameters())
         self.num_params = count_parameters(self.actor, requires_grad = True) + count_parameters(self.critic, requires_grad = True)
 
@@ -264,23 +282,25 @@ class PPOAgent:
 
         for _ in range(self.cfg.rollout_len):
             with torch.no_grad():
-                dist = self.actor.forward_eval(obs)
+                obs_dev = obs.to(self.device)
+                dist = self.actor.forward_eval(obs_dev)
                 action = dist.sample()
                 log_prob = dist.log_prob(action)
-                value = self.critic(obs)
+                value = self.critic(obs_dev)
+                env_action = action.clamp(self.actor.action_low, self.actor.action_high).cpu()
 
-            next_obs, reward, terminated, truncated, _ = env.step(action.clamp(self.actor.action_low, self.actor.action_high))
+            next_obs, reward, terminated, truncated, _ = env.step(env_action)
             term_bool, trunc_bool = terminated.bool(), truncated.bool()
             scaled_reward = self.reward_scaler(reward, term_bool | trunc_bool)
 
             self.collector.append(
                 state = obs,
-                action = action,
-                action_log_prob = log_prob,
+                action = action.cpu(),
+                action_log_prob = log_prob.cpu(),
                 reward = scaled_reward,
                 terminated = term_bool,
                 truncated = trunc_bool,
-                value = value
+                value = value.cpu()
             )
             obs = next_obs
 
@@ -288,7 +308,7 @@ class PPOAgent:
 
     def learn(self, next_obs: Tensor):
         with torch.no_grad():
-            next_value = self.critic(next_obs)
+            next_value = self.critic(next_obs.to(self.device)).cpu()
 
         gae = calc_gae(
             self.collector.env_major('reward'),
@@ -313,17 +333,21 @@ class PPOAgent:
 
         for _ in range(self.cfg.ppo_epochs):
             for batch in dataloader:
-                dist = self.actor(batch.state)
-                action_log_prob = dist.log_prob(batch.action)
+                state, action, old_log_prob, old_value, returns, advantages = (
+                    t.to(self.device)
+                    for t in (batch.state, batch.action, batch.action_log_prob, batch.value, batch.returns, batch.advantages)
+                )
+                dist = self.actor(state)
+                action_log_prob = dist.log_prob(action)
 
                 actor_loss = ppo_actor_loss(
                     action_log_prob,
-                    batch.action_log_prob,
-                    batch.advantages,
+                    old_log_prob,
+                    advantages,
                     eps_clip = self.cfg.eps_clip,
                     normalize_advantages = True
                 ).mean()
-                value_loss = clipped_value_loss_fn(self.critic(batch.state), batch.value, batch.returns, clip = self.cfg.eps_clip)
+                value_loss = clipped_value_loss_fn(self.critic(state), old_value, returns, clip = self.cfg.eps_clip)
                 loss = actor_loss + 0.5 * value_loss - self.cfg.entropy_coef * dist.entropy().mean()
 
                 self.optimizer.zero_grad()
@@ -360,7 +384,7 @@ class PPOAgent:
             action_bounds = self.action_bounds,
             obs_dim = self.obs_dim,
             action_dim = self.action_dim,
-            actor_state = self.actor.state_dict(),
+            actor_state = {k: v.cpu() for k, v in self.actor.state_dict().items()},
             env_state = env_state
         ), ckpt_path)
 
@@ -501,11 +525,14 @@ def main(
     lr: float = 3e-3,
     seeds = (0, 1, 2),
     workers: int = 6,
+    device: str = 'cpu',
+    use_fused_kernel: bool = True,
     output_dir: str = str(OUTPUT_DIR)
 ):
     out_dir = Path(output_dir)
     (out_dir / 'checkpoints').mkdir(parents = True, exist_ok = True)
 
+    resolved_device = resolve_device(device)
     seed_list = parse_seeds(seeds)
     arms = ('mlp', 'hyp_hyperplane', 'hyp_antipodal')
     jobs = [
@@ -516,29 +543,38 @@ def main(
             hidden_dim = hidden_dim,
             init_curvature = init_curvature,
             lr = lr,
-            out_dir = str(out_dir)
+            out_dir = str(out_dir),
+            device = str(resolved_device),
+            use_fused_kernel = use_fused_kernel
         )
         for arm in arms
         for seed in seed_list
     ]
 
-    print(f'Running {len(jobs)} PPO jobs on {ENV_ID} ({int(steps):,} steps, hidden = {hidden_dim}, seeds = {seed_list})', flush = True)
+    max_workers = 1 if resolved_device.type != 'cpu' else min(workers, len(jobs))
+    print(f'Running {len(jobs)} PPO jobs on {ENV_ID} ({int(steps):,} steps, hidden = {hidden_dim}, device = {resolved_device}, fused = {use_fused_kernel}, seeds = {seed_list})', flush = True)
     start_time, results = time.time(), []
 
-    with ProcessPoolExecutor(max_workers = min(workers, len(jobs))) as executor:
-        for future in as_completed([executor.submit(train_one, job) for job in jobs]):
-            result = future.result()
-            results.append(result)
-            log_table(dict(
-                done = f'{len(results)}/{len(jobs)}',
-                arm = result['arm'],
-                seed = result['seed'],
-                params = result['num_params'],
-                ret = f"{result['final_return']:.1f}",
-                sr = f"{100. * result['final_sr']:.1f}%",
-                curv = f"({result['k_actor_final']:.3f}, {result['k_critic_final']:.3f})",
-                sec = f"{result['elapsed_s']:.1f}"
-            ))
+    def record_result(result: dict):
+        results.append(result)
+        log_table(dict(
+            done = f'{len(results)}/{len(jobs)}',
+            arm = result['arm'],
+            seed = result['seed'],
+            params = result['num_params'],
+            ret = f"{result['final_return']:.1f}",
+            sr = f"{100. * result['final_sr']:.1f}%",
+            curv = f"({result['k_actor_final']:.3f}, {result['k_critic_final']:.3f})",
+            sec = f"{result['elapsed_s']:.1f}"
+        ))
+
+    if max_workers == 1:
+        for job in jobs:
+            record_result(train_one(job))
+    else:
+        with ProcessPoolExecutor(max_workers = max_workers) as executor:
+            for future in as_completed([executor.submit(train_one, job) for job in jobs]):
+                record_result(future.result())
 
     by_arm = defaultdict(list)
     for result in results:

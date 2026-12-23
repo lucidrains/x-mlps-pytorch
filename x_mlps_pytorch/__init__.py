@@ -89,5 +89,8 @@ from x_mlps_pytorch.vision_simba import (
 )
 
 from x_mlps_pytorch.hyperbolic_mlp import (
-    HyperbolicMLP
+    HyperbolicMLP,
+    create_hyperbolic_mlp,
+    is_mps_hyperbolic_available,
+    is_triton_hyperbolic_available
 )
