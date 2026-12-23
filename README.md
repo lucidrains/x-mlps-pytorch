@@ -208,3 +208,16 @@ values = critic(state) # (1,)
     url       = {https://arxiv.org/abs/1807.03247}
 }
 ```
+
+```bibtex
+@inproceedings{klein2026hyperpp,
+    title     = {Understanding and Improving Hyperbolic Deep Reinforcement Learning},
+    author    = {Timo Klein and Thomas Lang and Andrii Shkabrii and Alexander Sturm and Kevin Sidak and Lukas Miklautz and Claudia Plant and Yllka Velaj and Sebastian Tschiatschek},
+    booktitle = {International Conference on Learning Representations (ICLR)},
+    year      = {2026},
+    eprint    = {2512.14202},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.LG},
+    url       = {https://arxiv.org/abs/2512.14202}
+}
+```

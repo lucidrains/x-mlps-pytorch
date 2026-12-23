@@ -87,3 +87,7 @@ from x_mlps_pytorch.vision_simba import (
     VisionSimba,
     InterpolatedSpatialPool
 )
+
+from x_mlps_pytorch.hyperbolic_mlp import (
+    HyperbolicMLP
+)
