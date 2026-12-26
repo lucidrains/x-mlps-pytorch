@@ -29,6 +29,9 @@ pytestmark = pytest.mark.skipif(
 
 param = pytest.mark.parametrize
 
+def exists(v):
+    return v is not None
+
 def assert_fwd_bwd_close(fn_fused, fn_ref, tensors, atol = 3e-4, rtol = 3e-4):
     t_fused = [t.detach().clone().requires_grad_(True) for t in tensors]
     t_ref = [t.detach().clone().requires_grad_(True) for t in tensors]
@@ -43,7 +46,7 @@ def assert_fwd_bwd_close(fn_fused, fn_ref, tensors, atol = 3e-4, rtol = 3e-4):
     y_ref.backward(grad_out)
 
     for a, b in zip(t_fused, t_ref):
-        assert a.grad is not None and torch.isfinite(a.grad).all()
+        assert exists(a.grad) and torch.isfinite(a.grad).all()
         assert torch.allclose(a.grad, b.grad, atol = atol, rtol = rtol)
 
 # radial primitives (single-pass & multi-pass > 4096)
@@ -230,6 +233,32 @@ def test_triton_lorentz_linear_clamped_angle_and_frozen_weight():
     assert torch.allclose(mod_fused.bias.grad, mod_ref.bias.grad, atol = 5e-4, rtol = 5e-4)
     assert torch.allclose(c_f.grad, c_r.grad, atol = 1e-3, rtol = 1e-3)
 
+def test_triton_lorentz_linear_curvature_only_grad():
+    torch.manual_seed(11)
+    dev = 'cuda'
+    x = torch.randn(32, 48, device = dev) * 0.4
+    c_f = torch.tensor(0.75, device = dev, requires_grad = True)
+    c_r = torch.tensor(0.75, device = dev, requires_grad = True)
+
+    mod_fused = LorentzLinear(48, 32, max_norm = None, use_fused_kernel = True).to(dev)
+    with torch.no_grad():
+        mod_fused.bias.uniform_(-0.8, 0.8)
+    mod_ref = deepcopy(mod_fused)
+    mod_ref.use_fused_kernel = False
+
+    for mod in (mod_fused, mod_ref):
+        mod.weight.requires_grad_(False)
+        mod.bias.requires_grad_(False)
+
+    y_f = mod_fused(x, c_f)
+    y_r = mod_ref(x, c_r)
+    g = torch.randn_like(y_f)
+    y_f.backward(g)
+    y_r.backward(g)
+
+    assert exists(c_f.grad) and torch.isfinite(c_f.grad).all()
+    assert torch.allclose(c_f.grad, c_r.grad, atol = 1e-3, rtol = 1e-3)
+
 # geodesic antipodal linear & pairwise antipodal_minkowski_sim
 
 @param('learnable_scale', (False, True))
@@ -318,7 +347,7 @@ def test_triton_hyperbolic_mlp_matches_reference(mode, residual, use_rmsnorm, pe
 
     assert torch.allclose(x_f.grad, x_r.grad, atol = 2e-3, rtol = 2e-3)
     for (name, pf), (_, pr) in zip(mlp_fused.named_parameters(), mlp_ref.named_parameters()):
-        assert pf.grad is not None and torch.isfinite(pf.grad).all(), f'bad grad for {name}'
+        assert exists(pf.grad) and torch.isfinite(pf.grad).all(), f'bad grad for {name}'
         assert torch.allclose(pf.grad, pr.grad, atol = 2e-3, rtol = 2e-3), f'grad mismatch for {name}'
 
 def test_triton_hyperbolic_mlp_inference_and_1d():
@@ -331,3 +360,134 @@ def test_triton_hyperbolic_mlp_inference_and_1d():
             out_2d = mlp(torch.randn(9, 12, device = dev))
         assert out_1d.shape == () and torch.isfinite(out_1d).all()
         assert out_2d.shape == (9,) and torch.isfinite(out_2d).all()
+
+# double-backward (create_graph = True, e.g. R1 gradient penalty / Jacobian reg)
+
+def assert_double_bwd_close(fn_fused, fn_ref, tensors, atol = 2e-3, rtol = 2e-3):
+    t_f = [t.detach().clone().requires_grad_(True) for t in tensors]
+    t_r = [t.detach().clone().requires_grad_(True) for t in tensors]
+
+    y_f = fn_fused(*t_f)
+    y_r = fn_ref(*t_r)
+    v = torch.randn_like(y_f)
+
+    g_f = torch.autograd.grad((y_f * v).sum(), t_f, create_graph = True)
+    g_r = torch.autograd.grad((y_r * v).sum(), t_r, create_graph = True)
+
+    loss_f = sum(g.square().sum() for g in g_f)
+    loss_r = sum(g.square().sum() for g in g_r)
+    loss_f.backward()
+    loss_r.backward()
+
+    for gf, gr in zip(g_f, g_r):
+        assert torch.allclose(gf, gr, atol = atol, rtol = rtol)
+    for a, b in zip(t_f, t_r):
+        assert exists(a.grad) and torch.isfinite(a.grad).all()
+        assert torch.allclose(a.grad, b.grad, atol = atol, rtol = rtol)
+
+def test_triton_primitives_double_backward():
+    torch.manual_seed(9)
+    dev = 'cuda'
+    a = torch.randn(16, 32, device = dev) * 0.4
+    b = torch.randn(16, 32, device = dev) * 0.4
+    w = torch.tensor(0.35, device = dev)
+    c = torch.tensor(0.75, device = dev)
+
+    assert_double_bwd_close(
+        lambda x: clip_space_norm(x, 1.2, use_fused_kernel = True),
+        lambda x: clip_space_norm(x, 1.2, use_fused_kernel = False),
+        [a]
+    )
+    assert_double_bwd_close(
+        lambda x, cc: expmap0(x, cc, max_norm = 1.5, use_fused_kernel = True),
+        lambda x, cc: expmap0(x, cc, max_norm = 1.5, use_fused_kernel = False),
+        [a, c]
+    )
+    assert_double_bwd_close(
+        lambda x, cc: logmap0(x, cc, use_fused_kernel = True),
+        lambda x, cc: logmap0(x, cc, use_fused_kernel = False),
+        [a, c]
+    )
+    assert_double_bwd_close(
+        lambda x, cc: lorentz_to_poincare(x, cc, use_fused_kernel = True),
+        lambda x, cc: lorentz_to_poincare(x, cc, use_fused_kernel = False),
+        [a, c]
+    )
+    assert_double_bwd_close(
+        lambda x, cc: poincare_to_lorentz(x, cc, use_fused_kernel = True),
+        lambda x, cc: poincare_to_lorentz(x, cc, use_fused_kernel = False),
+        [a * 0.1, c]
+    )
+    assert_double_bwd_close(
+        lambda x, y, ww, cc: lorentz_lerp(x, y, ww, cc, use_fused_kernel = True),
+        lambda x, y, ww, cc: lorentz_lerp(x, y, ww, cc, use_fused_kernel = False),
+        [a, b, w, c]
+    )
+    assert_double_bwd_close(
+        lambda x, ww, cc: lorentz_lerp(x, x, ww, cc, use_fused_kernel = True),
+        lambda x, ww, cc: lorentz_lerp(x, x, ww, cc, use_fused_kernel = False),
+        [a, w, c]
+    )
+    assert_double_bwd_close(
+        lambda x, y, cc: lorentz_distance(x, y, cc, use_fused_kernel = True),
+        lambda x, y, cc: lorentz_distance(x, y, cc, use_fused_kernel = False),
+        [a, b, c]
+    )
+    q = torch.randn(2, 3, 8, 16, device = dev) * 0.4
+    k = torch.randn(2, 3, 6, 16, device = dev) * 0.4
+    c_h = torch.tensor([0.2, 0.8, 1.5], device = dev).view(1, 3, 1, 1)
+    assert_double_bwd_close(
+        lambda qq, kk, cc: antipodal_minkowski_sim(qq, kk, cc, use_fused_kernel = True),
+        lambda qq, kk, cc: antipodal_minkowski_sim(qq, kk, cc, use_fused_kernel = False),
+        [q, k, c_h]
+    )
+
+@param('mode', ('hyperplane', 'antipodal'))
+@param('hybrid', (False, True))
+@param('residual', (False, True))
+@param('per_layer_curvature', (False, True))
+def test_triton_hyperbolic_mlp_double_backward_r1(mode, hybrid, residual, per_layer_curvature):
+    if hybrid and mode != 'hyperplane':
+        return
+
+    torch.manual_seed(10)
+    dev = 'cuda'
+    mlp_f = HyperbolicMLP(
+        18, 32, 32, 1,
+        mode = mode,
+        hybrid = hybrid,
+        residual = residual,
+        use_rmsnorm = True,
+        per_layer_curvature = per_layer_curvature,
+        squeeze_out = True,
+        use_fused_kernel = True
+    ).to(dev)
+    mlp_r = deepcopy(mlp_f)
+    for mod in mlp_r.modules():
+        if hasattr(mod, 'use_fused_kernel'):
+            mod.use_fused_kernel = False
+
+    x = torch.randn(16, 18, device = dev) * 0.5
+    x_f = x.detach().clone().requires_grad_(True)
+    x_r = x.detach().clone().requires_grad_(True)
+
+    y_f = mlp_f(x_f)
+    y_r = mlp_r(x_r)
+    gx_f, = torch.autograd.grad(y_f.sum(), x_f, create_graph = True)
+    gx_r, = torch.autograd.grad(y_r.sum(), x_r, create_graph = True)
+
+    assert gx_f.requires_grad
+    assert torch.allclose(gx_f, gx_r, atol = 2e-3, rtol = 2e-3)
+
+    r1_f = gx_f.square().sum(dim = -1).mean()
+    r1_r = gx_r.square().sum(dim = -1).mean()
+    r1_f.backward()
+    r1_r.backward()
+
+    assert torch.allclose(x_f.grad, x_r.grad, atol = 3e-3, rtol = 3e-3)
+    for (name, pf), (_, pr) in zip(mlp_f.named_parameters(), mlp_r.named_parameters()):
+        if not exists(pr.grad):
+            assert not exists(pf.grad), f'unexpected grad for {name}'
+        else:
+            assert exists(pf.grad) and torch.isfinite(pf.grad).all(), f'bad grad for {name}'
+            assert torch.allclose(pf.grad, pr.grad, atol = 3e-3, rtol = 3e-3), f'r1 grad mismatch for {name}'

@@ -9,7 +9,7 @@ from typing import Callable, Literal
 
 import torch
 import torch.nn.functional as F
-from torch import nn, cat, Tensor
+from torch import nn, cat, is_tensor, Tensor
 from torch.nn import Identity, Linear, Module, ModuleList, Parameter
 
 from einops import einsum, rearrange, reduce
@@ -21,6 +21,32 @@ from x_mlps_pytorch import triton_hyperbolic as triton_kernels
 from x_mlps_pytorch.mps_hyperbolic import is_mps_hyperbolic_available
 from x_mlps_pytorch.triton_hyperbolic import is_triton_hyperbolic_available
 
+__all__ = (
+    'is_mps_hyperbolic_available',
+    'is_triton_hyperbolic_available',
+    'clip_space_norm',
+    'expmap0',
+    'logmap0',
+    'lorentz_to_poincare',
+    'poincare_to_lorentz',
+    'lorentz_distance',
+    'lorentz_lerp',
+    'lorentz_hyperplane_inner',
+    'antipodal_minkowski_sim',
+    'hyperbolic_feature_scaling',
+    'lorentz_linear',
+    'antipodal_linear',
+    'Curvature',
+    'HyperbolicFeatureScaling',
+    'LorentzLinear',
+    'LorentzMLR',
+    'GeodesicAntipodalLinear',
+    'Residual',
+    'HyperbolicResidual',
+    'HyperbolicMLP',
+    'create_hyperbolic_mlp'
+)
+
 # helpers
 
 def exists(v):
@@ -30,35 +56,36 @@ def default(v, d):
     return v if exists(v) else d
 
 def is_scalar(v: float | Tensor | None) -> bool:
-    return not torch.is_tensor(v) or v.numel() == 1
+    return not is_tensor(v) or v.numel() == 1
 
 def same_dtype(*tensors: Tensor | None) -> bool:
-    ref = None
-    for t in tensors:
-        if not exists(t):
-            continue
-        if ref is None:
-            ref = t.dtype
-        elif t.dtype != ref:
-            return False
-    return ref is not None
+    dtypes = {t.dtype for t in tensors if exists(t)}
+    return len(dtypes) == 1
 
 def resolve_kernels(
     use_fused_kernel: bool,
     primary: tuple[Tensor | None, ...],
+    *,
+    scalars: tuple[float | Tensor | None, ...] = (),
     extra: tuple[float | Tensor | None, ...] = ()
 ):
     if not use_fused_kernel or not same_dtype(*primary):
         return None
 
+    if not all(is_scalar(v) for v in scalars):
+        return None
+
     ref = next((t for t in primary if exists(t)), None)
+
     if not exists(ref):
         return None
 
-    if ref.is_cuda and triton_kernels.can_use(*primary, *extra):
+    all_args = (*primary, *scalars, *extra)
+
+    if ref.is_cuda and triton_kernels.can_use(*all_args):
         return triton_kernels
 
-    if ref.device.type == 'mps' and mps_kernels.can_use(*primary, *extra):
+    if ref.device.type == 'mps' and mps_kernels.can_use(*all_args):
         return mps_kernels
 
     return None
@@ -75,27 +102,14 @@ def cast_like(value: float | Tensor, ref: Tensor) -> Tensor:
 
 def promote_fp32(*tensors: Tensor) -> tuple[torch.dtype, tuple[Tensor, ...]]:
     orig_dtype = tensors[0].dtype
-    dtype = torch.float32 if orig_dtype in (torch.float16, torch.bfloat16) else orig_dtype
-    return orig_dtype, tuple(tensor.to(dtype) for tensor in tensors)
+
+    if orig_dtype not in (torch.float16, torch.bfloat16):
+        return orig_dtype, tensors
+
+    return orig_dtype, tuple(tensor.float() for tensor in tensors)
 
 def sum_sq(tensor: Tensor) -> Tensor:
     return reduce(tensor.square(), '... dim -> ... 1', 'sum')
-
-def clip_space_norm(
-    spatial: Tensor,
-    max_norm: float | None,
-    eps: float = 1e-8,
-    *,
-    use_fused_kernel: bool = True
-) -> Tensor:
-    if not exists(max_norm):
-        return spatial
-
-    if exists(k := resolve_kernels(use_fused_kernel, (spatial,))):
-        return k.clip_space_norm(spatial, max_norm, eps = eps)
-
-    norm = sum_sq(spatial).add(eps * eps).sqrt()
-    return spatial * (max_norm / norm).clamp(max = 1.)
 
 def clamp_scaled_sq(scaled_sq: Tensor, max_val: float) -> tuple[Tensor, Tensor]:
     max_sq = max_val * max_val
@@ -104,11 +118,18 @@ def clamp_scaled_sq(scaled_sq: Tensor, max_val: float) -> tuple[Tensor, Tensor]:
     scale = torch.where(is_clamped, max_val / safe_sq.sqrt(), torch.ones_like(scaled_sq))
     return scaled_sq.clamp(max = max_sq), scale
 
-def orthogonal_linear(dim_in: int, dim_out: int, bias: bool = True, gain: float = math.sqrt(2.)) -> Linear:
+def orthogonal_linear(
+    dim_in: int,
+    dim_out: int,
+    bias: bool = True,
+    gain: float = math.sqrt(2.)
+) -> Linear:
     layer = Linear(dim_in, dim_out, bias = bias)
     nn.init.orthogonal_(layer.weight, gain = gain)
+
     if exists(layer.bias):
         nn.init.zeros_(layer.bias)
+
     return layer
 
 # analytic trig (smooth at zero)
@@ -129,15 +150,47 @@ def eval_near_zero(
     return torch.where(near_zero, taylor, exact_fn(safe_root))
 
 def cosh_sqrt(squared: Tensor) -> Tensor:
-    return eval_near_zero(squared, (1., 1. / 2., 1. / 24., 1. / 720.), torch.cosh)
+    return eval_near_zero(
+        squared,
+        (1., 1. / 2., 1. / 24., 1. / 720.),
+        torch.cosh
+    )
 
 def sinh_over_sqrt(squared: Tensor) -> Tensor:
-    return eval_near_zero(squared, (1., 1. / 6., 1. / 120., 1. / 5040.), lambda root: root.sinh() / root)
+    return eval_near_zero(
+        squared,
+        (1., 1. / 6., 1. / 120., 1. / 5040.),
+        lambda root: root.sinh() / root
+    )
 
 def asinh_over_sqrt(squared: Tensor) -> Tensor:
-    return eval_near_zero(squared, (1., -1. / 6., 3. / 40., -5. / 112.), lambda root: root.asinh() / root)
+    return eval_near_zero(
+        squared,
+        (1., -1. / 6., 3. / 40., -5. / 112.),
+        lambda root: root.asinh() / root
+    )
 
 # lorentz primitives (spatial coords, smooth down to zero curvature)
+
+def clip_space_norm(
+    spatial: Tensor,
+    max_norm: float | None,
+    eps: float = 1e-8,
+    *,
+    use_fused_kernel: bool = True
+) -> Tensor:
+    if not exists(max_norm):
+        return spatial
+
+    kernels = resolve_kernels(use_fused_kernel, (spatial,))
+
+    if exists(kernels):
+        return kernels.clip_space_norm(spatial, max_norm, eps = eps)
+
+    orig_dtype, (spatial,) = promote_fp32(spatial)
+    norm = sum_sq(spatial).add(eps * eps).sqrt()
+    out = spatial * (max_norm / norm).clamp(max = 1.)
+    return out.to(orig_dtype)
 
 def expmap0(
     tangent: Tensor,
@@ -146,9 +199,12 @@ def expmap0(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if is_scalar(curvature) and exists(k := resolve_kernels(use_fused_kernel, (tangent,), (curvature,))):
-        return k.expmap0(tangent, curvature = curvature, max_norm = max_norm)
+    kernels = resolve_kernels(use_fused_kernel, (tangent,), scalars = (curvature,))
 
+    if exists(kernels):
+        return kernels.expmap0(tangent, curvature = curvature, max_norm = max_norm)
+
+    orig_dtype, (tangent,) = promote_fp32(tangent)
     curvature = cast_like(curvature, tangent)
     scaled_sq = curvature * sum_sq(tangent)
 
@@ -156,7 +212,7 @@ def expmap0(
         scaled_sq, scale = clamp_scaled_sq(scaled_sq, max_norm)
         tangent = tangent * scale
 
-    return sinh_over_sqrt(scaled_sq) * tangent
+    return (sinh_over_sqrt(scaled_sq) * tangent).to(orig_dtype)
 
 def logmap0(
     point: Tensor,
@@ -164,11 +220,14 @@ def logmap0(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if is_scalar(curvature) and exists(k := resolve_kernels(use_fused_kernel, (point,), (curvature,))):
-        return k.logmap0(point, curvature = curvature)
+    kernels = resolve_kernels(use_fused_kernel, (point,), scalars = (curvature,))
 
+    if exists(kernels):
+        return kernels.logmap0(point, curvature = curvature)
+
+    orig_dtype, (point,) = promote_fp32(point)
     curvature = cast_like(curvature, point)
-    return asinh_over_sqrt(curvature * sum_sq(point)) * point
+    return (asinh_over_sqrt(curvature * sum_sq(point)) * point).to(orig_dtype)
 
 def lorentz_to_poincare(
     point: Tensor,
@@ -176,12 +235,15 @@ def lorentz_to_poincare(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if is_scalar(curvature) and exists(k := resolve_kernels(use_fused_kernel, (point,), (curvature,))):
-        return k.lorentz_to_poincare(point, curvature = curvature)
+    kernels = resolve_kernels(use_fused_kernel, (point,), scalars = (curvature,))
 
+    if exists(kernels):
+        return kernels.lorentz_to_poincare(point, curvature = curvature)
+
+    orig_dtype, (point,) = promote_fp32(point)
     curvature = cast_like(curvature, point)
     point_time = (1. + curvature * sum_sq(point)).sqrt()
-    return point / (1. + point_time)
+    return (point / (1. + point_time)).to(orig_dtype)
 
 def poincare_to_lorentz(
     poincare: Tensor,
@@ -190,25 +252,41 @@ def poincare_to_lorentz(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if is_scalar(curvature) and exists(k := resolve_kernels(use_fused_kernel, (poincare,), (curvature,))):
-        return k.poincare_to_lorentz(poincare, curvature = curvature, eps = eps)
+    kernels = resolve_kernels(use_fused_kernel, (poincare,), scalars = (curvature,))
 
+    if exists(kernels):
+        return kernels.poincare_to_lorentz(poincare, curvature = curvature, eps = eps)
+
+    orig_dtype, (poincare,) = promote_fp32(poincare)
     curvature = cast_like(curvature, poincare)
     scaled_sq = (curvature * sum_sq(poincare)).clamp(max = 1. - eps)
-    return (2. * poincare) / (1. - scaled_sq)
+    return ((2. * poincare) / (1. - scaled_sq)).to(orig_dtype)
 
-def minkowski_hyp_term(first_sq: Tensor, second_sq: Tensor, curvature: float | Tensor) -> Tensor:
+def minkowski_hyp_term(
+    first_sq: Tensor,
+    second_sq: Tensor,
+    curvature: float | Tensor
+) -> Tensor:
     first_time = (1. + curvature * first_sq).sqrt()
     second_time = (1. + curvature * second_sq).sqrt()
     return (first_sq + second_sq + curvature * first_sq * second_sq) / (1. + first_time * second_time)
 
-def lorentz_sq_to_geodesic(chord_sq: Tensor, curvature: float | Tensor, eps: float = 1e-6) -> Tensor:
+def lorentz_sq_to_geodesic(
+    chord_sq: Tensor,
+    curvature: float | Tensor,
+    eps: float = 1e-6
+) -> Tensor:
     safe_sq = chord_sq.clamp(min = 0.) + eps
     return safe_sq.sqrt() * asinh_over_sqrt(0.25 * curvature * safe_sq)
 
-def lorentz_chord_sq(first: Tensor, second: Tensor, curvature: float | Tensor) -> Tensor:
+def lorentz_chord_sq(
+    first: Tensor,
+    second: Tensor,
+    curvature: float | Tensor
+) -> Tensor:
     inner = reduce(first * second, '... dim -> ... 1', 'sum')
-    return (2. * (minkowski_hyp_term(sum_sq(first), sum_sq(second), curvature) - inner)).clamp(min = 0.)
+    hyp = minkowski_hyp_term(sum_sq(first), sum_sq(second), curvature)
+    return (2. * (hyp - inner)).clamp(min = 0.)
 
 def lorentz_distance(
     first: Tensor,
@@ -219,13 +297,26 @@ def lorentz_distance(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if is_scalar(curvature) and exists(k := resolve_kernels(use_fused_kernel, (first, second), (curvature,))):
-        return k.lorentz_distance(first, second, curvature = curvature, keepdim = keepdim, eps = eps)
+    kernels = resolve_kernels(use_fused_kernel, (first, second), scalars = (curvature,))
+
+    if exists(kernels):
+        return kernels.lorentz_distance(
+            first,
+            second,
+            curvature = curvature,
+            keepdim = keepdim,
+            eps = eps
+        )
 
     orig_dtype, (first, second) = promote_fp32(first, second)
     curvature = cast_like(curvature, first)
-    dist = lorentz_sq_to_geodesic(lorentz_chord_sq(first, second, curvature), curvature, eps).to(orig_dtype)
-    return dist if keepdim else rearrange(dist, '... 1 -> ...')
+    chord_sq = lorentz_chord_sq(first, second, curvature)
+    dist = lorentz_sq_to_geodesic(chord_sq, curvature, eps).to(orig_dtype)
+
+    if keepdim:
+        return dist
+
+    return rearrange(dist, '... 1 -> ...')
 
 def lorentz_hyperplane_inner(
     point: Tensor,
@@ -251,17 +342,28 @@ def lorentz_hyperplane_inner(
 
 # geodesic antipodal (nGPT-pytorch / hGPT)
 
-def _can_broadcast_pairwise_curv(queries: Tensor, keys: Tensor, curvature: float | Tensor) -> bool:
+def can_broadcast_pairwise_curvature(
+    queries: Tensor,
+    keys: Tensor,
+    curvature: float | Tensor
+) -> bool:
     if is_scalar(curvature):
         return True
+
     if keys.ndim < 3:
         return False
+
     prefix = queries.shape[:-2]
-    c_shape = curvature.shape[:-2] if (curvature.ndim == len(prefix) + 2 and curvature.shape[-2:] == (1, 1)) else curvature.shape
-    if len(c_shape) > len(prefix):
+    curv_shape = curvature.shape
+
+    if curvature.ndim == len(prefix) + 2 and curv_shape[-2:] == (1, 1):
+        curv_shape = curv_shape[:-2]
+
+    if len(curv_shape) > len(prefix):
         return False
-    pad = (1,) * (len(prefix) - len(c_shape)) + c_shape
-    return all(a == b or a == 1 for a, b in zip(pad, prefix))
+
+    padded = (1,) * (len(prefix) - len(curv_shape)) + curv_shape
+    return all(a in (1, b) for a, b in zip(padded, prefix))
 
 def antipodal_minkowski_sim(
     queries: Tensor,
@@ -271,18 +373,26 @@ def antipodal_minkowski_sim(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if _can_broadcast_pairwise_curv(queries, keys, curvature) and exists(k := resolve_kernels(use_fused_kernel, (queries, keys), (curvature,))):
-        return k.antipodal_minkowski_sim(queries, keys, curvature = curvature, eps = eps)
+    if can_broadcast_pairwise_curvature(queries, keys, curvature):
+        kernels = resolve_kernels(use_fused_kernel, (queries, keys), extra = (curvature,))
+
+        if exists(kernels):
+            return kernels.antipodal_minkowski_sim(
+                queries,
+                keys,
+                curvature = curvature,
+                eps = eps
+            )
 
     orig_dtype, (queries, keys) = promote_fp32(queries, keys)
     curvature = cast_like(curvature, queries)
 
+    queries_sq = sum_sq(queries)
+
     if keys.ndim == 2:
-        queries_sq = sum_sq(queries)
         keys_sq = reduce(keys.square(), 'out dim -> out', 'sum')
         inner = F.linear(queries, keys)
     else:
-        queries_sq = sum_sq(queries)
         keys_sq = rearrange(sum_sq(keys), '... j 1 -> ... 1 j')
         inner = einsum(queries, keys, '... i dim, ... j dim -> ... i j')
 
@@ -301,8 +411,10 @@ def lorentz_lerp(
     *,
     use_fused_kernel: bool = True
 ) -> Tensor:
-    if is_scalar(weight) and is_scalar(curvature) and exists(k := resolve_kernels(use_fused_kernel, (start, end), (weight, curvature))):
-        return k.lorentz_lerp(start, end, weight, curvature = curvature)
+    kernels = resolve_kernels(use_fused_kernel, (start, end), scalars = (weight, curvature))
+
+    if exists(kernels):
+        return kernels.lorentz_lerp(start, end, weight, curvature = curvature)
 
     orig_dtype, (start, end) = promote_fp32(start, end)
     weight = cast_like(weight, start)
@@ -314,6 +426,157 @@ def lorentz_lerp(
     denom = (1. + curvature * weight_prod * chord_sq).sqrt()
 
     return (interpolated / denom).to(orig_dtype)
+
+# composite functional ops (shared by modules and kernel double-backward)
+
+def hyperbolic_feature_scaling(
+    features: Tensor,
+    scale_logit: Tensor,
+    curvature: float | Tensor = 1.,
+    *,
+    atanh_alpha: float,
+    eps: float = 1e-5,
+    apply_expmap: bool = False,
+    max_norm: float | None = 15.,
+    use_fused_kernel: bool = True
+) -> Tensor:
+    kernels = resolve_kernels(
+        use_fused_kernel,
+        (features,),
+        scalars = (scale_logit, curvature)
+    )
+
+    if exists(kernels):
+        return kernels.feature_scaling(
+            features,
+            scale_logit,
+            curvature,
+            atanh_alpha = atanh_alpha,
+            eps = eps,
+            apply_expmap = apply_expmap,
+            max_norm = max_norm
+        )
+
+    orig_dtype, (features,) = promote_fp32(features)
+    curvature = cast_like(curvature, features)
+
+    normed = F.rms_norm(features, features.shape[-1:], eps = eps)
+    bounded = normed.tanh() * (features.shape[-1] ** -0.5)
+
+    max_radius = atanh_alpha / curvature.clamp(min = 1e-4).sqrt()
+    scaled = max_radius * scale_logit.to(features.dtype).sigmoid() * bounded
+
+    if apply_expmap:
+        out = expmap0(scaled, curvature, max_norm = max_norm, use_fused_kernel = use_fused_kernel)
+    else:
+        out = scaled
+
+    return out.to(orig_dtype)
+
+def lorentz_linear(
+    point: Tensor,
+    weight: Tensor,
+    bias: Tensor | None,
+    curvature: float | Tensor = 1.,
+    *,
+    is_mlr: bool = False,
+    max_angle: float = 10.,
+    max_norm: float | None = None,
+    eps: float = 1e-8,
+    use_fused_kernel: bool = True
+) -> Tensor:
+    kernels = resolve_kernels(
+        use_fused_kernel,
+        (point, weight, bias),
+        scalars = (curvature,)
+    )
+
+    if exists(kernels):
+        return kernels.lorentz_linear(
+            point,
+            weight,
+            bias,
+            curvature,
+            is_mlr = is_mlr,
+            max_angle = max_angle,
+            max_norm = max_norm,
+            eps = eps
+        )
+
+    orig_dtype, (point, weight) = promote_fp32(point, weight)
+    bias = bias.to(point.dtype) if exists(bias) else None
+    curvature = cast_like(curvature, point)
+
+    inner, weight_norm = lorentz_hyperplane_inner(
+        point,
+        weight,
+        bias,
+        curvature,
+        max_angle = max_angle,
+        eps = eps
+    )
+
+    if is_mlr:
+        out = inner * asinh_over_sqrt(curvature * (inner / weight_norm).square())
+        return out.to(orig_dtype)
+
+    out = clip_space_norm(inner, max_norm, eps = eps, use_fused_kernel = use_fused_kernel)
+    return out.to(orig_dtype)
+
+def antipodal_linear(
+    point: Tensor,
+    weight: Tensor,
+    curvature: float | Tensor = 1.,
+    *,
+    scale: Tensor | None = None,
+    bias: Tensor | None = None,
+    input_scale: float = 1.,
+    base_out_scale: float = 1.,
+    apply_curvature_scale: bool = False,
+    eps: float = 1e-6,
+    use_fused_kernel: bool = True
+) -> Tensor:
+    if weight.ndim == 2:
+        kernels = resolve_kernels(
+            use_fused_kernel,
+            (point, weight, scale, bias),
+            scalars = (curvature,)
+        )
+
+        if exists(kernels):
+            return kernels.antipodal_linear(
+                point,
+                weight,
+                curvature,
+                scale = scale,
+                bias = bias,
+                input_scale = input_scale,
+                base_out_scale = base_out_scale,
+                apply_curvature_scale = apply_curvature_scale,
+                eps = eps
+            )
+
+    orig_dtype, (point, weight) = promote_fp32(point, weight)
+    curvature = cast_like(curvature, point)
+
+    out = antipodal_minkowski_sim(
+        point * input_scale,
+        weight,
+        curvature,
+        eps = eps,
+        use_fused_kernel = use_fused_kernel
+    )
+
+    out_scale = base_out_scale * (1. + 0.5 * curvature).sqrt() if apply_curvature_scale else base_out_scale
+    out = out * out_scale
+
+    if exists(scale):
+        out = out * scale.to(point.dtype)
+
+    if exists(bias):
+        out = out + bias.to(point.dtype)
+
+    return out.to(orig_dtype)
 
 # curvature
 
@@ -329,6 +592,7 @@ class Curvature(Module):
     ):
         super().__init__()
         assert init >= 0., 'curvature must be non-negative'
+
         self.learnable = learnable
         self.min_curvature = float(min_curvature)
         self.max_curvature = float(max_curvature)
@@ -346,12 +610,15 @@ class Curvature(Module):
         if not self.learnable:
             return self.fixed_curvature
 
-        return F.softplus(self.raw_curvature).clamp(min = self.min_curvature, max = self.max_curvature)
+        return F.softplus(self.raw_curvature).clamp(
+            min = self.min_curvature,
+            max = self.max_curvature
+        )
 
 # layers
 
 class HyperbolicFeatureScaling(Module):
-    # bounded feature scaling (klein et al. prop 4.2, eq 10)
+    # bounded feature scaling (Klein et al. prop 4.2, eq 10)
 
     def __init__(
         self,
@@ -362,6 +629,7 @@ class HyperbolicFeatureScaling(Module):
     ):
         super().__init__()
         assert 0. < alpha < 1., 'alpha must be in (0, 1)'
+
         self.inv_sqrt_dim = dim ** -0.5
         self.atanh_alpha = math.atanh(alpha)
         self.eps = eps
@@ -376,19 +644,16 @@ class HyperbolicFeatureScaling(Module):
         apply_expmap: bool = False,
         max_norm: float | None = 15.
     ) -> Tensor:
-        if is_scalar(curvature) and exists(k := resolve_kernels(self.use_fused_kernel, (features,), (self.scale_logit, curvature))):
-            return k.feature_scaling(
-                features, self.scale_logit, curvature,
-                atanh_alpha = self.atanh_alpha, eps = self.eps,
-                apply_expmap = apply_expmap, max_norm = max_norm
-            )
-
-        curvature = cast_like(curvature, features)
-        normed = F.rms_norm(features, features.shape[-1:], eps = self.eps)
-        bounded = normed.tanh() * self.inv_sqrt_dim
-        max_radius = self.atanh_alpha / curvature.clamp(min = 1e-4).sqrt()
-        scaled = max_radius * self.scale_logit.sigmoid() * bounded
-        return expmap0(scaled, curvature, max_norm = max_norm, use_fused_kernel = self.use_fused_kernel) if apply_expmap else scaled
+        return hyperbolic_feature_scaling(
+            features,
+            self.scale_logit,
+            curvature,
+            atanh_alpha = self.atanh_alpha,
+            eps = self.eps,
+            apply_expmap = apply_expmap,
+            max_norm = max_norm,
+            use_fused_kernel = self.use_fused_kernel
+        )
 
 class LorentzLinear(Module):
     def __init__(
@@ -409,33 +674,47 @@ class LorentzLinear(Module):
         self.max_norm = max_norm
         self.use_fused_kernel = use_fused_kernel
 
-    def forward(self, point: Tensor, curvature: float | Tensor = 1.) -> Tensor:
-        if is_scalar(curvature) and exists(k := resolve_kernels(self.use_fused_kernel, (point, self.weight, self.bias), (curvature,))):
-            return k.lorentz_linear(
-                point, self.weight, self.bias, curvature,
-                is_mlr = False, max_angle = self.max_angle, max_norm = self.max_norm
-            )
-
-        curvature = cast_like(curvature, point)
-        out, _ = lorentz_hyperplane_inner(point, self.weight, self.bias, curvature, max_angle = self.max_angle)
-        return clip_space_norm(out, self.max_norm, use_fused_kernel = self.use_fused_kernel)
+    def forward(
+        self,
+        point: Tensor,
+        curvature: float | Tensor = 1.
+    ) -> Tensor:
+        return lorentz_linear(
+            point,
+            self.weight,
+            self.bias,
+            curvature,
+            is_mlr = False,
+            max_angle = self.max_angle,
+            max_norm = self.max_norm,
+            use_fused_kernel = self.use_fused_kernel
+        )
 
 class LorentzMLR(LorentzLinear):
-    # hyperboloid mlr (klein et al. eq 26)
+    # hyperboloid mlr (Klein et al. eq 26)
 
-    def __init__(self, dim_in: int, dim_out: int, **kwargs):
+    def __init__(
+        self,
+        dim_in: int,
+        dim_out: int,
+        **kwargs
+    ):
         super().__init__(dim_in, dim_out, max_norm = None, **kwargs)
 
-    def forward(self, point: Tensor, curvature: float | Tensor = 1.) -> Tensor:
-        if is_scalar(curvature) and exists(k := resolve_kernels(self.use_fused_kernel, (point, self.weight, self.bias), (curvature,))):
-            return k.lorentz_linear(
-                point, self.weight, self.bias, curvature,
-                is_mlr = True, max_angle = self.max_angle
-            )
-
-        curvature = cast_like(curvature, point)
-        inner, weight_norm = lorentz_hyperplane_inner(point, self.weight, self.bias, curvature, max_angle = self.max_angle)
-        return inner * asinh_over_sqrt(curvature * (inner / weight_norm).square())
+    def forward(
+        self,
+        point: Tensor,
+        curvature: float | Tensor = 1.
+    ) -> Tensor:
+        return lorentz_linear(
+            point,
+            self.weight,
+            self.bias,
+            curvature,
+            is_mlr = True,
+            max_angle = self.max_angle,
+            use_fused_kernel = self.use_fused_kernel
+        )
 
 class GeodesicAntipodalLinear(Module):
     def __init__(
@@ -460,40 +739,43 @@ class GeodesicAntipodalLinear(Module):
         self.scale = Parameter(torch.full((dim_out,), float(init_scale))) if learnable_scale else None
         self.bias = Parameter(torch.zeros(dim_out)) if bias else None
 
-    def forward(self, point: Tensor, curvature: float | Tensor = 1.) -> Tensor:
-        if is_scalar(curvature) and exists(k := resolve_kernels(self.use_fused_kernel, (point, self.weight, self.scale, self.bias), (curvature,))):
-            return k.antipodal_linear(
-                point, self.weight, curvature,
-                scale = self.scale, bias = self.bias,
-                input_scale = self.input_scale, base_out_scale = self.base_out_scale,
-                apply_curv_scale = True, eps = self.eps
-            )
-
-        curvature = cast_like(curvature, point)
-        out = antipodal_minkowski_sim(point * self.input_scale, self.weight, curvature, eps = self.eps, use_fused_kernel = self.use_fused_kernel)
-        out = out * (self.base_out_scale * (1. + 0.5 * curvature).sqrt())
-
-        if exists(self.scale):
-            out = out * self.scale
-
-        if exists(self.bias):
-            out = out + self.bias
-
-        return out
+    def forward(
+        self,
+        point: Tensor,
+        curvature: float | Tensor = 1.
+    ) -> Tensor:
+        return antipodal_linear(
+            point,
+            self.weight,
+            curvature,
+            scale = self.scale,
+            bias = self.bias,
+            input_scale = self.input_scale,
+            base_out_scale = self.base_out_scale,
+            apply_curvature_scale = True,
+            eps = self.eps,
+            use_fused_kernel = self.use_fused_kernel
+        )
 
 class Residual(Module):
     def forward(self, residual: Tensor, out: Tensor, curvature: Tensor) -> Tensor:
         return residual + out
 
 class HyperbolicResidual(Module):
-    def __init__(self, init_alpha: float = 0.25, use_fused_kernel: bool = True):
+    def __init__(
+        self,
+        init_alpha: float = 0.25,
+        use_fused_kernel: bool = True
+    ):
         super().__init__()
         self.raw_alpha = Parameter(torch.tensor(logit(init_alpha)))
         self.use_fused_kernel = use_fused_kernel
 
     def forward(self, residual: Tensor, out: Tensor, curvature: Tensor) -> Tensor:
         return lorentz_lerp(
-            residual, out, self.raw_alpha.sigmoid(),
+            residual,
+            out,
+            self.raw_alpha.sigmoid(),
             curvature = curvature,
             use_fused_kernel = self.use_fused_kernel
         )
@@ -559,7 +841,15 @@ class HyperbolicMLP(Module):
             max_curvature = max_curvature
         )
 
-        self.feature_scaling = HyperbolicFeatureScaling(dims[-2], alpha = scaling_alpha, use_fused_kernel = use_fused_kernel) if use_feature_scaling else None
+        self.feature_scaling = (
+            HyperbolicFeatureScaling(
+                dims[-2],
+                alpha = scaling_alpha,
+                use_fused_kernel = use_fused_kernel
+            )
+            if use_feature_scaling else None
+        )
+
         self.layers = ModuleList([])
 
         for layer_index, (dim_in, dim_out) in enumerate(dim_in_out, start = 1):
@@ -572,20 +862,48 @@ class HyperbolicMLP(Module):
 
             if mode == 'antipodal':
                 layer = GeodesicAntipodalLinear(
-                    dim_in, dim_out, bias = bias,
+                    dim_in,
+                    dim_out,
+                    bias = bias,
                     init_scale = output_init_scale if is_last else 1.,
                     use_fused_kernel = use_fused_kernel
                 )
             elif is_last:
-                layer = LorentzMLR(dim_in, dim_out, bias = bias, init_gain = output_init_scale, use_fused_kernel = use_fused_kernel)
+                layer = LorentzMLR(
+                    dim_in,
+                    dim_out,
+                    bias = bias,
+                    init_gain = output_init_scale,
+                    use_fused_kernel = use_fused_kernel
+                )
             elif hybrid:
                 layer = orthogonal_linear(dim_in, dim_out, bias = bias)
             else:
-                layer = LorentzLinear(dim_in, dim_out, bias = bias, max_norm = None, use_fused_kernel = use_fused_kernel)
+                layer = LorentzLinear(
+                    dim_in,
+                    dim_out,
+                    bias = bias,
+                    max_norm = None,
+                    use_fused_kernel = use_fused_kernel
+                )
 
-            layer_act = Identity() if skip_activation else (deepcopy(activation) if isinstance(activation, Module) else activation)
+            if skip_activation:
+                layer_act = Identity()
+            elif isinstance(activation, Module):
+                layer_act = deepcopy(activation)
+            else:
+                layer_act = activation
+
             norm = RMSNorm(dim_in, elementwise_affine = False) if use_norm else Identity()
-            residual_fn = (Residual() if hybrid else HyperbolicResidual(residual_init_alpha, use_fused_kernel = use_fused_kernel)) if use_residual else None
+
+            residual_fn = None
+
+            if use_residual:
+                residual_fn = (
+                    Residual()
+                    if hybrid
+                    else HyperbolicResidual(residual_init_alpha, use_fused_kernel = use_fused_kernel)
+                )
 
             self.layers.append(ModuleList([norm, layer, layer_act, residual_fn]))
 
@@ -615,7 +933,11 @@ class HyperbolicMLP(Module):
 
             out = layer(hidden) if (self.hybrid and not is_last) else layer(hidden, layer_curvature)
             out = activation(out)
-            x = residual_fn(x, out, layer_curvature) if exists(residual_fn) else out
+
+            if exists(residual_fn):
+                x = residual_fn(x, out, layer_curvature)
+            else:
+                x = out
 
         if self.squeeze_out:
             x = rearrange(x, '... 1 -> ...')
@@ -645,8 +967,10 @@ def create_hyperbolic_mlp(
         dims = (default(dim_in, dim), default(dim_out, dim))
     else:
         dims = (dim,) * (depth + 1)
+
         if exists(dim_in):
             dims = (dim_in, *dims)
+
         if exists(dim_out):
             dims = (*dims, dim_out)
 
