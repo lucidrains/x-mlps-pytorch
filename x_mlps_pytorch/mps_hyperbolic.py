@@ -704,12 +704,13 @@ kernel void feature_scaling_fwd(
     float eps = params.z;
     float c_is_tensor = params.w;
     float max_norm = extra.x;
+    float min_curvature = extra.y;
 
     float c = load_scalar(c_buf, c_scalar, c_is_tensor);
     float inv_d = 1.0f / (float)dim;
     float inv_sqrt_d = rsqrt((float)dim);
     float sig = 1.0f / (1.0f + exp(-logit_buf[0]));
-    float gamma = (atanh_alpha * rsqrt(max(c, 1e-4f))) * sig;
+    float gamma = (atanh_alpha * rsqrt(max(c, min_curvature))) * sig;
 
     ulong base = row * dim;
     threadgroup float scratch[8];
@@ -808,12 +809,13 @@ kernel void feature_scaling_bwd(
     float eps = params.z;
     float c_is_tensor = params.w;
     float max_norm = extra.x;
+    float min_curvature = extra.y;
 
     float c = load_scalar(c_buf, c_scalar, c_is_tensor);
     float inv_d = 1.0f / (float)dim;
     float inv_sqrt_d = rsqrt((float)dim);
     float sig = 1.0f / (1.0f + exp(-logit_buf[0]));
-    float gamma = (atanh_alpha * rsqrt(max(c, 1e-4f))) * sig;
+    float gamma = (atanh_alpha * rsqrt(max(c, min_curvature))) * sig;
 
     ulong base = row * dim;
     threadgroup float scratch[2][8];
@@ -925,7 +927,7 @@ kernel void feature_scaling_bwd(
             dlogit_rows[row] = d_gamma * gamma * (1.0f - sig);
         }}
         if (flags & FS_NEED_C) {{
-            float dc_scale = (c > 1e-4f) ? (d_gamma * (-0.5f * gamma / c)) : 0.0f;
+            float dc_scale = (c > min_curvature) ? (d_gamma * (-0.5f * gamma / max(c, min_curvature))) : 0.0f;
             dc_rows[row] = dc_exp + dc_scale;
         }}
     }}
@@ -2020,6 +2022,7 @@ class _MpsFeatureScalingFn(Function):
         curvature_scalar: float,
         atanh_alpha: float,
         eps: float,
+        min_curvature: float,
         apply_expmap: bool,
         max_norm: float
     ):
@@ -2039,7 +2042,7 @@ class _MpsFeatureScalingFn(Function):
             out_flat,
             (num_rows, dim, int(apply_expmap), 0),
             (curv_spec.scalar, atanh_alpha, eps, curv_spec.flag),
-            (max_norm, 0., 0., 0.),
+            (max_norm, min_curvature, 0., 0.),
             threads = (num_rows * tg_size,),
             group_size = (tg_size,)
         )
@@ -2050,6 +2053,7 @@ class _MpsFeatureScalingFn(Function):
         ctx.curv_spec = curv_spec
         ctx.atanh_alpha = atanh_alpha
         ctx.eps = eps
+        ctx.min_curvature = min_curvature
         ctx.apply_expmap = apply_expmap
         ctx.max_norm = max_norm
 
@@ -2067,6 +2071,7 @@ class _MpsFeatureScalingFn(Function):
                 ctx.curv_spec.scalar,
                 ctx.atanh_alpha,
                 ctx.eps,
+                ctx.min_curvature,
                 ctx.apply_expmap,
                 ctx.max_norm,
                 grad_out,
@@ -2101,7 +2106,7 @@ class _MpsFeatureScalingFn(Function):
             dc_rows,
             (num_rows, dim, int(ctx.apply_expmap), flags),
             (ctx.curv_spec.scalar, ctx.atanh_alpha, ctx.eps, ctx.curv_spec.flag),
-            (ctx.max_norm, 0., 0., 0.),
+            (ctx.max_norm, ctx.min_curvature, 0., 0.),
             threads = (num_rows * tg_size,),
             group_size = (tg_size,)
         )
@@ -2110,7 +2115,7 @@ class _MpsFeatureScalingFn(Function):
         grad_logit = ctx.logit_spec.restore_grad(dlogit_rows.sum()) if need_logit else None
         grad_c = ctx.curv_spec.restore_grad(dc_rows.sum()) if need_c else None
 
-        return grad_x, grad_logit, grad_c, None, None, None, None, None
+        return grad_x, grad_logit, grad_c, None, None, None, None, None, None
 
 class _MpsLorentzLerpFn(Function):
     @staticmethod
@@ -2910,6 +2915,7 @@ def mps_feature_scaling(
     *,
     atanh_alpha: float,
     eps: float = 1e-5,
+    min_curvature: float = 1e-4,
     apply_expmap: bool = False,
     max_norm: float | None = 15.
 ) -> Tensor:
@@ -2922,6 +2928,7 @@ def mps_feature_scaling(
         curv_scalar,
         float(atanh_alpha),
         float(eps),
+        float(min_curvature),
         bool(apply_expmap),
         max_norm_val
     )

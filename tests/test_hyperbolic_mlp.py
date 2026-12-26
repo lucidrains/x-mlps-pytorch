@@ -176,6 +176,22 @@ def test_klein_feature_scaling_bound(curvature, alpha):
     poincare = lorentz_to_poincare(point, curvature = curvature)
     assert (poincare.norm(dim = -1) <= alpha / math.sqrt(curvature) + 1e-4).all()
 
+    mlp = HyperbolicMLP(
+        16, 256, 256, 14,
+        hybrid = True,
+        curvature = curvature,
+        min_curvature = 1e-5,
+        scaling_alpha = alpha,
+        output_init_scale = 0.01
+    )
+    assert mlp.feature_scaling.min_curvature == 1e-5
+    with torch.no_grad():
+        out_std = mlp(torch.randn(128, 16)).std().item()
+    assert 2e-3 < out_std < 2e-2
+
+    clamped = HyperbolicFeatureScaling(32, alpha = alpha, min_curvature = 0.5)
+    assert torch.allclose(clamped(features, curvature = 0.1), clamped(features, curvature = 0.5))
+
 # mlp variants
 
 @param('mode', ('hyperplane', 'antipodal'))

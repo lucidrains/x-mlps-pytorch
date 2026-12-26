@@ -201,6 +201,7 @@ def feature_scaling_double_backward(
     curvature_scalar: float,
     atanh_alpha: float,
     eps: float,
+    min_curvature: float,
     apply_expmap: bool,
     max_norm: float,
     grad_out: Tensor,
@@ -217,6 +218,7 @@ def feature_scaling_double_backward(
             default(curv_in, curvature_scalar),
             atanh_alpha = atanh_alpha,
             eps = eps,
+            min_curvature = min_curvature,
             apply_expmap = apply_expmap,
             max_norm = eff_max_norm,
             use_fused_kernel = False

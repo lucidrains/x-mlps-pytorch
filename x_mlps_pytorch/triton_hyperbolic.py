@@ -431,6 +431,7 @@ if TRITON_AVAILABLE:
         c_scalar,
         atanh_alpha,
         eps,
+        min_curvature,
         max_norm,
         DO_EXPMAP: tl.constexpr,
         C_IS_TENSOR: tl.constexpr,
@@ -441,7 +442,7 @@ if TRITON_AVAILABLE:
         pid = tl.program_id(0)
         c = tl.load(c_ptr).to(tl.float32) if C_IS_TENSOR else c_scalar
         sig = 1.0 / (1.0 + tl.exp(-tl.load(logit_ptr).to(tl.float32)))
-        gamma = (atanh_alpha * libdevice.rsqrt(tl.maximum(c, 1e-4))) * sig
+        gamma = (atanh_alpha * libdevice.rsqrt(tl.maximum(c, min_curvature))) * sig
         inv_d = 1.0 / dim
         inv_sqrt_d = libdevice.rsqrt(dim.to(tl.float32))
 
@@ -513,6 +514,7 @@ if TRITON_AVAILABLE:
         c_scalar,
         atanh_alpha,
         eps,
+        min_curvature,
         max_norm,
         DO_EXPMAP: tl.constexpr,
         C_IS_TENSOR: tl.constexpr,
@@ -525,7 +527,7 @@ if TRITON_AVAILABLE:
         pid = tl.program_id(0)
         c = tl.load(c_ptr).to(tl.float32) if C_IS_TENSOR else c_scalar
         sig = 1.0 / (1.0 + tl.exp(-tl.load(logit_ptr).to(tl.float32)))
-        gamma = (atanh_alpha * libdevice.rsqrt(tl.maximum(c, 1e-4))) * sig
+        gamma = (atanh_alpha * libdevice.rsqrt(tl.maximum(c, min_curvature))) * sig
         inv_d = 1.0 / dim
         inv_sqrt_d = libdevice.rsqrt(dim.to(tl.float32))
 
@@ -563,7 +565,7 @@ if TRITON_AVAILABLE:
                 tl.store(dlogit_ptr + pid, dlogit)
 
             if NEED_C:
-                dc_scale = tl.where(c > 1e-4, d_gamma * (-0.5 * gamma / tl.maximum(c, 1e-4)), 0.0)
+                dc_scale = tl.where(c > min_curvature, d_gamma * (-0.5 * gamma / tl.maximum(c, min_curvature)), 0.0)
                 tl.store(dc_ptr + pid, tl.sum(tl.where(mask_m, dc_exp + dc_scale, 0.0), axis = 0))
         else:
             row = pid.to(tl.int64)
@@ -628,7 +630,7 @@ if TRITON_AVAILABLE:
                 tl.store(dlogit_ptr + pid, d_gamma * gamma * (1.0 - sig))
 
             if NEED_C:
-                dc_scale = tl.where(c > 1e-4, d_gamma * (-0.5 * gamma / tl.maximum(c, 1e-4)), 0.0)
+                dc_scale = tl.where(c > min_curvature, d_gamma * (-0.5 * gamma / tl.maximum(c, min_curvature)), 0.0)
                 tl.store(dc_ptr + pid, dc_exp + dc_scale)
 
     # 3. fused lorentz_lerp & lorentz_distance
@@ -1710,6 +1712,7 @@ class _TritonFeatureScalingFn(Function):
         curvature_scalar: float,
         atanh_alpha: float,
         eps: float,
+        min_curvature: float,
         apply_expmap: bool,
         max_norm: float
     ):
@@ -1732,6 +1735,7 @@ class _TritonFeatureScalingFn(Function):
             curv_spec.scalar,
             atanh_alpha,
             eps,
+            min_curvature,
             max_norm,
             DO_EXPMAP = apply_expmap,
             C_IS_TENSOR = curv_spec.is_tensor,
@@ -1746,6 +1750,7 @@ class _TritonFeatureScalingFn(Function):
         ctx.curv_spec = curv_spec
         ctx.atanh_alpha = atanh_alpha
         ctx.eps = eps
+        ctx.min_curvature = min_curvature
         ctx.apply_expmap = apply_expmap
         ctx.max_norm = max_norm
 
@@ -1763,6 +1768,7 @@ class _TritonFeatureScalingFn(Function):
                 ctx.curv_spec.scalar,
                 ctx.atanh_alpha,
                 ctx.eps,
+                ctx.min_curvature,
                 ctx.apply_expmap,
                 ctx.max_norm,
                 grad_out,
@@ -1796,6 +1802,7 @@ class _TritonFeatureScalingFn(Function):
             ctx.curv_spec.scalar,
             ctx.atanh_alpha,
             ctx.eps,
+            ctx.min_curvature,
             ctx.max_norm,
             DO_EXPMAP = ctx.apply_expmap,
             C_IS_TENSOR = ctx.curv_spec.is_tensor,
@@ -1810,7 +1817,7 @@ class _TritonFeatureScalingFn(Function):
         grad_logit = ctx.logit_spec.restore_grad(dlogit_blocks.sum()) if need_logit else None
         grad_c = ctx.curv_spec.restore_grad(dc_blocks.sum()) if need_c else None
 
-        return grad_x, grad_logit, grad_c, None, None, None, None, None
+        return grad_x, grad_logit, grad_c, None, None, None, None, None, None
 
 class _TritonLorentzLerpFn(Function):
     @staticmethod
@@ -2703,6 +2710,7 @@ def triton_feature_scaling(
     *,
     atanh_alpha: float,
     eps: float = 1e-5,
+    min_curvature: float = 1e-4,
     apply_expmap: bool = False,
     max_norm: float | None = 15.
 ) -> Tensor:
@@ -2715,6 +2723,7 @@ def triton_feature_scaling(
         curv_scalar,
         float(atanh_alpha),
         float(eps),
+        float(min_curvature),
         bool(apply_expmap),
         max_norm_val
     )

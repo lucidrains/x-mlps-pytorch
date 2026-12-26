@@ -94,8 +94,8 @@ def logit(prob: float) -> float:
     assert 0. < prob < 1., 'probability must be in (0, 1)'
     return math.log(prob / (1. - prob))
 
-def inv_softplus(value: float) -> float:
-    return value if value > 20. else (value + math.log(-math.expm1(-value)))
+def inv_softplus(value: float, threshold: float = 20.) -> float:
+    return value if value > threshold else (value + math.log(-math.expm1(-value)))
 
 def cast_like(value: float | Tensor, ref: Tensor) -> Tensor:
     return cast_tensor(value, device = ref.device, dtype = ref.dtype)
@@ -149,25 +149,28 @@ def eval_near_zero(
 
     return torch.where(near_zero, taylor, exact_fn(safe_root))
 
-def cosh_sqrt(squared: Tensor) -> Tensor:
+def cosh_sqrt(squared: Tensor, threshold: float = 1e-4) -> Tensor:
     return eval_near_zero(
         squared,
         (1., 1. / 2., 1. / 24., 1. / 720.),
-        torch.cosh
+        torch.cosh,
+        threshold = threshold
     )
 
-def sinh_over_sqrt(squared: Tensor) -> Tensor:
+def sinh_over_sqrt(squared: Tensor, threshold: float = 1e-4) -> Tensor:
     return eval_near_zero(
         squared,
         (1., 1. / 6., 1. / 120., 1. / 5040.),
-        lambda root: root.sinh() / root
+        lambda root: root.sinh() / root,
+        threshold = threshold
     )
 
-def asinh_over_sqrt(squared: Tensor) -> Tensor:
+def asinh_over_sqrt(squared: Tensor, threshold: float = 1e-4) -> Tensor:
     return eval_near_zero(
         squared,
         (1., -1. / 6., 3. / 40., -5. / 112.),
-        lambda root: root.asinh() / root
+        lambda root: root.asinh() / root,
+        threshold = threshold
     )
 
 # lorentz primitives (spatial coords, smooth down to zero curvature)
@@ -436,10 +439,13 @@ def hyperbolic_feature_scaling(
     *,
     atanh_alpha: float,
     eps: float = 1e-5,
+    min_curvature: float = 1e-4,
     apply_expmap: bool = False,
     max_norm: float | None = 15.,
     use_fused_kernel: bool = True
 ) -> Tensor:
+    assert min_curvature > 0., 'min_curvature must be positive'
+
     kernels = resolve_kernels(
         use_fused_kernel,
         (features,),
@@ -453,6 +459,7 @@ def hyperbolic_feature_scaling(
             curvature,
             atanh_alpha = atanh_alpha,
             eps = eps,
+            min_curvature = min_curvature,
             apply_expmap = apply_expmap,
             max_norm = max_norm
         )
@@ -463,7 +470,7 @@ def hyperbolic_feature_scaling(
     normed = F.rms_norm(features, features.shape[-1:], eps = eps)
     bounded = normed.tanh() * (features.shape[-1] ** -0.5)
 
-    max_radius = atanh_alpha / curvature.clamp(min = 1e-4).sqrt()
+    max_radius = atanh_alpha / curvature.clamp(min = min_curvature).sqrt()
     scaled = max_radius * scale_logit.to(features.dtype).sigmoid() * bounded
 
     if apply_expmap:
@@ -480,11 +487,16 @@ def lorentz_linear(
     curvature: float | Tensor = 1.,
     *,
     is_mlr: bool = False,
+    rescale_output: bool = False,
+    min_curvature: float = 1e-4,
     max_angle: float = 10.,
     max_norm: float | None = None,
     eps: float = 1e-8,
     use_fused_kernel: bool = True
 ) -> Tensor:
+    if rescale_output:
+        assert min_curvature > 0., 'min_curvature must be positive when rescale_output = True'
+
     kernels = resolve_kernels(
         use_fused_kernel,
         (point, weight, bias),
@@ -492,7 +504,7 @@ def lorentz_linear(
     )
 
     if exists(kernels):
-        return kernels.lorentz_linear(
+        out = kernels.lorentz_linear(
             point,
             weight,
             bias,
@@ -502,6 +514,13 @@ def lorentz_linear(
             max_norm = max_norm,
             eps = eps
         )
+
+        if rescale_output:
+            orig_dtype, (out,) = promote_fp32(out)
+            curv = cast_like(curvature, out)
+            out = (out * (curv.clamp(min = min_curvature) * point.shape[-1]).sqrt()).to(orig_dtype)
+
+        return out
 
     orig_dtype, (point, weight) = promote_fp32(point, weight)
     bias = bias.to(point.dtype) if exists(bias) else None
@@ -518,9 +537,12 @@ def lorentz_linear(
 
     if is_mlr:
         out = inner * asinh_over_sqrt(curvature * (inner / weight_norm).square())
-        return out.to(orig_dtype)
+    else:
+        out = clip_space_norm(inner, max_norm, eps = eps, use_fused_kernel = use_fused_kernel)
 
-    out = clip_space_norm(inner, max_norm, eps = eps, use_fused_kernel = use_fused_kernel)
+    if rescale_output:
+        out = out * (curvature.clamp(min = min_curvature) * point.shape[-1]).sqrt()
+
     return out.to(orig_dtype)
 
 def antipodal_linear(
@@ -588,7 +610,8 @@ class Curvature(Module):
         learnable: bool = True,
         num_layers: int | None = None,
         min_curvature: float = 0.,
-        max_curvature: float = 10.
+        max_curvature: float = 10.,
+        eps: float = 1e-5
     ):
         super().__init__()
         assert init >= 0., 'curvature must be non-negative'
@@ -601,7 +624,7 @@ class Curvature(Module):
 
         if learnable:
             assert 0. <= min_curvature <= init <= max_curvature
-            init_raw = inv_softplus(max(float(init), 1e-5))
+            init_raw = inv_softplus(max(float(init), eps))
             self.raw_curvature = Parameter(torch.full(param_shape, init_raw))
         else:
             self.register_buffer('fixed_curvature', torch.full(param_shape, float(init)))
@@ -625,14 +648,18 @@ class HyperbolicFeatureScaling(Module):
         dim: int,
         alpha: float = 0.95,
         eps: float = 1e-5,
+        min_curvature: float = 1e-4,
+        max_norm: float | None = 15.,
         use_fused_kernel: bool = True
     ):
         super().__init__()
         assert 0. < alpha < 1., 'alpha must be in (0, 1)'
+        assert min_curvature > 0., 'min_curvature must be positive'
 
-        self.inv_sqrt_dim = dim ** -0.5
         self.atanh_alpha = math.atanh(alpha)
         self.eps = eps
+        self.min_curvature = min_curvature
+        self.max_norm = max_norm
         self.use_fused_kernel = use_fused_kernel
         self.scale_logit = Parameter(torch.tensor(0.))
 
@@ -642,7 +669,7 @@ class HyperbolicFeatureScaling(Module):
         curvature: float | Tensor = 1.,
         *,
         apply_expmap: bool = False,
-        max_norm: float | None = 15.
+        max_norm: float | None = None
     ) -> Tensor:
         return hyperbolic_feature_scaling(
             features,
@@ -650,8 +677,9 @@ class HyperbolicFeatureScaling(Module):
             curvature,
             atanh_alpha = self.atanh_alpha,
             eps = self.eps,
+            min_curvature = self.min_curvature,
             apply_expmap = apply_expmap,
-            max_norm = max_norm,
+            max_norm = default(max_norm, self.max_norm),
             use_fused_kernel = self.use_fused_kernel
         )
 
@@ -665,6 +693,7 @@ class LorentzLinear(Module):
         init_gain: float = 1.,
         max_angle: float = 10.,
         max_norm: float | None = 1e3,
+        eps: float = 1e-8,
         use_fused_kernel: bool = True
     ):
         super().__init__()
@@ -672,6 +701,7 @@ class LorentzLinear(Module):
         self.bias = Parameter(torch.zeros(dim_out)) if bias else None
         self.max_angle = max_angle
         self.max_norm = max_norm
+        self.eps = eps
         self.use_fused_kernel = use_fused_kernel
 
     def forward(
@@ -687,6 +717,7 @@ class LorentzLinear(Module):
             is_mlr = False,
             max_angle = self.max_angle,
             max_norm = self.max_norm,
+            eps = self.eps,
             use_fused_kernel = self.use_fused_kernel
         )
 
@@ -697,9 +728,14 @@ class LorentzMLR(LorentzLinear):
         self,
         dim_in: int,
         dim_out: int,
+        *,
+        rescale_output: bool = False,
+        min_curvature: float = 1e-4,
         **kwargs
     ):
         super().__init__(dim_in, dim_out, max_norm = None, **kwargs)
+        self.rescale_output = rescale_output
+        self.min_curvature = min_curvature
 
     def forward(
         self,
@@ -712,7 +748,10 @@ class LorentzMLR(LorentzLinear):
             self.bias,
             curvature,
             is_mlr = True,
+            rescale_output = self.rescale_output,
+            min_curvature = self.min_curvature,
             max_angle = self.max_angle,
+            eps = self.eps,
             use_fused_kernel = self.use_fused_kernel
         )
 
@@ -725,6 +764,7 @@ class GeodesicAntipodalLinear(Module):
         bias: bool = True,
         learnable_scale: bool = False,
         init_scale: float = 1.,
+        apply_curvature_scale: bool = True,
         eps: float = 1e-6,
         use_fused_kernel: bool = True
     ):
@@ -732,6 +772,7 @@ class GeodesicAntipodalLinear(Module):
         self.eps = eps
         self.input_scale = dim_in ** -0.5
         self.base_out_scale = math.sqrt(dim_in / 2.)
+        self.apply_curvature_scale = apply_curvature_scale
         self.use_fused_kernel = use_fused_kernel
 
         weight_std = (dim_in ** -0.5) * (1. if learnable_scale else float(init_scale))
@@ -752,7 +793,7 @@ class GeodesicAntipodalLinear(Module):
             bias = self.bias,
             input_scale = self.input_scale,
             base_out_scale = self.base_out_scale,
-            apply_curvature_scale = True,
+            apply_curvature_scale = self.apply_curvature_scale,
             eps = self.eps,
             use_fused_kernel = self.use_fused_kernel
         )
@@ -795,7 +836,7 @@ class HyperbolicMLP(Module):
         curvature: float = 0.1,
         learnable_curvature: bool = True,
         per_layer_curvature: bool = False,
-        min_curvature: float = 0.,
+        min_curvature: float | None = None,
         max_curvature: float = 10.,
         feature_scaling: bool = True,
         scaling_alpha: float = 0.95,
@@ -803,7 +844,12 @@ class HyperbolicMLP(Module):
         residual_init_alpha: float = 0.25,
         use_rmsnorm: bool = False,
         output_init_scale: float = 1.,
+        max_angle: float = 10.,
         max_norm: float | None = 1e3,
+        expmap_max_norm: float | None = 15.,
+        eps: float | None = None,
+        norm_eps: float = 1e-5,
+        curvature_eps: float = 1e-5,
         activate_last: bool = False,
         squeeze_out: bool = False,
         use_fused_kernel: bool = True
@@ -819,17 +865,22 @@ class HyperbolicMLP(Module):
         dim_in_out = tuple(zip(dims[:-1], dims[1:]))
         num_layers = len(dim_in_out)
         use_feature_scaling = feature_scaling and mode == 'hyperplane' and num_layers > 1
+        min_curvature = default(min_curvature, 1e-4 if use_feature_scaling else 0.)
+
+        if use_feature_scaling:
+            assert min_curvature > 0., 'min_curvature must be positive when feature_scaling = True'
 
         if use_feature_scaling and not learnable_curvature:
             assert curvature > 0., 'curvature must be positive when feature_scaling = True'
 
-        eff_min_curvature = max(min_curvature, 1e-4) if (use_feature_scaling and learnable_curvature) else min_curvature
+        layer_eps = default(eps, 1e-6 if mode == 'antipodal' else 1e-8)
 
         self.dims = dims
         self.mode = mode
         self.hybrid = hybrid
         self.per_layer_curvature = per_layer_curvature
         self.max_norm = max_norm
+        self.eps = layer_eps
         self.squeeze_out = squeeze_out
         self.use_fused_kernel = use_fused_kernel
 
@@ -837,14 +888,18 @@ class HyperbolicMLP(Module):
             init = curvature,
             learnable = learnable_curvature,
             num_layers = num_layers if per_layer_curvature else None,
-            min_curvature = eff_min_curvature,
-            max_curvature = max_curvature
+            min_curvature = min_curvature,
+            max_curvature = max_curvature,
+            eps = curvature_eps
         )
 
         self.feature_scaling = (
             HyperbolicFeatureScaling(
                 dims[-2],
                 alpha = scaling_alpha,
+                eps = norm_eps,
+                min_curvature = min_curvature,
+                max_norm = expmap_max_norm,
                 use_fused_kernel = use_fused_kernel
             )
             if use_feature_scaling else None
@@ -866,6 +921,7 @@ class HyperbolicMLP(Module):
                     dim_out,
                     bias = bias,
                     init_scale = output_init_scale if is_last else 1.,
+                    eps = layer_eps,
                     use_fused_kernel = use_fused_kernel
                 )
             elif is_last:
@@ -874,6 +930,10 @@ class HyperbolicMLP(Module):
                     dim_out,
                     bias = bias,
                     init_gain = output_init_scale,
+                    rescale_output = use_feature_scaling,
+                    min_curvature = min_curvature,
+                    max_angle = max_angle,
+                    eps = layer_eps,
                     use_fused_kernel = use_fused_kernel
                 )
             elif hybrid:
@@ -883,7 +943,9 @@ class HyperbolicMLP(Module):
                     dim_in,
                     dim_out,
                     bias = bias,
+                    max_angle = max_angle,
                     max_norm = None,
+                    eps = layer_eps,
                     use_fused_kernel = use_fused_kernel
                 )
 
@@ -894,7 +956,7 @@ class HyperbolicMLP(Module):
             else:
                 layer_act = activation
 
-            norm = RMSNorm(dim_in, elementwise_affine = False) if use_norm else Identity()
+            norm = RMSNorm(dim_in, eps = norm_eps, elementwise_affine = False) if use_norm else Identity()
 
             residual_fn = None
 
@@ -929,7 +991,12 @@ class HyperbolicMLP(Module):
             if is_last and exists(self.feature_scaling):
                 hidden = self.feature_scaling(hidden, layer_curvature, apply_expmap = True)
             elif self.mode == 'hyperplane' and not self.hybrid:
-                hidden = clip_space_norm(hidden, self.max_norm, use_fused_kernel = self.use_fused_kernel)
+                hidden = clip_space_norm(
+                    hidden,
+                    self.max_norm,
+                    eps = self.eps,
+                    use_fused_kernel = self.use_fused_kernel
+                )
 
             out = layer(hidden) if (self.hybrid and not is_last) else layer(hidden, layer_curvature)
             out = activation(out)

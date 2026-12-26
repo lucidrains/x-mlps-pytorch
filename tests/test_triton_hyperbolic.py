@@ -1,3 +1,4 @@
+import math
 from copy import deepcopy
 
 import pytest
@@ -19,7 +20,8 @@ from x_mlps_pytorch.hyperbolic_mlp import (
     poincare_to_lorentz,
     lorentz_distance,
     lorentz_lerp,
-    antipodal_minkowski_sim
+    antipodal_minkowski_sim,
+    hyperbolic_feature_scaling
 )
 
 pytestmark = pytest.mark.skipif(
@@ -108,8 +110,9 @@ def test_triton_feature_scaling_fwd_bwd(dim, apply_expmap, c_val, dtype):
     x = torch.randn(n, dim, device = dev, dtype = dtype)
     c = torch.tensor(c_val, device = dev, dtype = torch.float32)
 
-    fs_fused = HyperbolicFeatureScaling(dim, use_fused_kernel = True).to(dev, dtype = dtype)
-    fs_ref = HyperbolicFeatureScaling(dim, use_fused_kernel = False).to(dev, dtype = torch.float32)
+    min_c = 0.5 if c_val == 0.25 else 1e-4
+    fs_fused = HyperbolicFeatureScaling(dim, min_curvature = min_c, use_fused_kernel = True).to(dev, dtype = dtype)
+    fs_ref = HyperbolicFeatureScaling(dim, min_curvature = min_c, use_fused_kernel = False).to(dev, dtype = torch.float32)
     with torch.no_grad():
         fs_fused.scale_logit.fill_(0.35)
         fs_ref.scale_logit.fill_(0.35)
@@ -175,7 +178,7 @@ def test_triton_lorentz_linear_and_mlr_fwd_bwd(is_mlr, bias, c_val, dtype):
     c = torch.tensor(c_val, device = dev, dtype = torch.float32)
 
     cls = LorentzMLR if is_mlr else LorentzLinear
-    kwargs = dict(bias = bias) if is_mlr else dict(bias = bias, max_norm = 2.5)
+    kwargs = dict(bias = bias, rescale_output = bias, min_curvature = 0.1) if is_mlr else dict(bias = bias, max_norm = 2.5)
     mod_fused = cls(65, 81, use_fused_kernel = True, **kwargs).to(dev, dtype = dtype)
     mod_ref = deepcopy(mod_fused).float()
     mod_ref.use_fused_kernel = False
@@ -195,14 +198,16 @@ def test_triton_lorentz_linear_and_mlr_fwd_bwd(is_mlr, bias, c_val, dtype):
     y_f.backward(grad_out)
     y_r.backward(grad_out)
 
+    out_scale = math.sqrt(max(c_val, 0.1) * 65) if (is_mlr and bias) else 1.
     tol = 6e-4 if dtype == torch.float32 else 8e-2
-    assert torch.allclose(y_f, y_r, atol = tol, rtol = tol)
-    assert torch.allclose(x_f.grad, x_r.grad, atol = tol, rtol = tol)
-    assert torch.allclose(mod_fused.weight.grad.float(), mod_ref.weight.grad, atol = tol * 2, rtol = tol * 2)
+    atol = tol * out_scale
+    assert torch.allclose(y_f, y_r, atol = atol, rtol = tol)
+    assert torch.allclose(x_f.grad, x_r.grad, atol = atol, rtol = tol)
+    assert torch.allclose(mod_fused.weight.grad.float(), mod_ref.weight.grad, atol = atol * 2, rtol = tol * 2)
     if bias:
-        assert torch.allclose(mod_fused.bias.grad.float(), mod_ref.bias.grad, atol = tol * 2, rtol = tol * 2)
+        assert torch.allclose(mod_fused.bias.grad.float(), mod_ref.bias.grad, atol = atol * 2, rtol = tol * 2)
     if bias or is_mlr:
-        assert torch.allclose(c_f.grad, c_r.grad, atol = tol * 4, rtol = tol * 4)
+        assert torch.allclose(c_f.grad, c_r.grad, atol = atol * 4, rtol = tol * 4)
 
 def test_triton_lorentz_linear_clamped_angle_and_frozen_weight():
     torch.manual_seed(4)
@@ -432,6 +437,12 @@ def test_triton_primitives_double_backward():
         lambda x, y, cc: lorentz_distance(x, y, cc, use_fused_kernel = True),
         lambda x, y, cc: lorentz_distance(x, y, cc, use_fused_kernel = False),
         [a, b, c]
+    )
+    scale_logit = torch.tensor(0.35, device = dev)
+    assert_double_bwd_close(
+        lambda x, sl, cc: hyperbolic_feature_scaling(x, sl, cc, atanh_alpha = 1.8, min_curvature = 0.5, apply_expmap = True, use_fused_kernel = True),
+        lambda x, sl, cc: hyperbolic_feature_scaling(x, sl, cc, atanh_alpha = 1.8, min_curvature = 0.5, apply_expmap = True, use_fused_kernel = False),
+        [a, scale_logit, c]
     )
     q = torch.randn(2, 3, 8, 16, device = dev) * 0.4
     k = torch.randn(2, 3, 6, 16, device = dev) * 0.4
